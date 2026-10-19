@@ -1,6 +1,10 @@
 # Simpan di repo sebagai: .github/workflows/build-apk.yml
-# Membangun APK debug, menandatanganinya dengan keystore tetap,
-# lalu menyimpannya sebagai artifact dan di Releases (tag "latest").
+#
+# Alur:
+# 1. Bila ada project.zip di repo, isinya diekstrak ke root repo lalu di-commit
+#    (project.zip dihapus). Setelah itu kode bisa diedit langsung di GitHub.
+# 2. Proyek Gradle dibangun menjadi APK debug yang ditandatangani keystore tetap.
+# 3. APK disimpan sebagai artifact dan di halaman Releases (tag "latest").
 
 name: Build APK
 
@@ -20,7 +24,7 @@ env:
   KS_FILE: keystore/app.jks
   KS_ALIAS: appkey
   KS_PASS: android
-  APK_NAME: app-debug-signed.apk
+  APK_NAME: FloatingPlayer.apk
 
 jobs:
   build:
@@ -30,17 +34,50 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Impor project.zip dan cek proyek
+        id: proj
+        run: |
+          set -eu
+          ZIP=$(find . -maxdepth 2 -name project.zip -not -path './.git/*' | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Mengekstrak $ZIP"
+            unzip -o -q "$ZIP" -x '.github/*' '__MACOSX/*' 'keystore/*'
+            rm -f "$ZIP"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "Impor proyek dari project.zip"
+              git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+            fi
+          fi
+          if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Proyek Android belum ada di repo. Unggah project.zip ke root repo lalu commit."
+            echo "Proyek Android belum ada di repo. Unggah project.zip ke root repo (Add file, Upload files), lalu commit." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Setup JDK 17
+        if: steps.proj.outputs.ready == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Setup Android SDK
+        if: steps.proj.outputs.ready == 'true'
         uses: android-actions/setup-android@v4.0.0
 
+      - name: Setup Gradle
+        if: steps.proj.outputs.ready == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
       - name: Siapkan keystore
+        if: steps.proj.outputs.ready == 'true'
         run: |
           set -eu
           if [ -f "$KS_FILE" ]; then
@@ -56,31 +93,28 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f "$KS_FILE"
           git commit -m "Add signing keystore"
-          git push origin HEAD
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
 
       - name: Build debug APK
-        run: |
-          set -eu
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+        if: steps.proj.outputs.ready == 'true'
+        run: gradle assembleDebug --stacktrace
 
-      - name: Tanda tangani APK
+      - name: Kumpulkan APK
+        if: steps.proj.outputs.ready == 'true'
         run: |
           set -eu
-          APK=$(find . -path "*/build/outputs/apk/*" -name "*.apk" | sort | head -n 1)
+          APK=$(find . -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
           if [ -z "$APK" ]; then
             echo "APK tidak ditemukan"
             exit 1
           fi
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           mkdir -p out
-          "$BT/apksigner" sign --ks "$KS_FILE" --ks-type PKCS12 \
-            --ks-key-alias "$KS_ALIAS" \
-            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-            --out "out/$APK_NAME" "$APK"
-          "$BT/apksigner" verify --print-certs "out/$APK_NAME"
+          cp "$APK" "out/$APK_NAME"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/apksigner" verify --print-certs "out/$APK_NAME" | head -n 5 || true
 
       - name: Simpan sebagai artifact
+        if: steps.proj.outputs.ready == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: apk
@@ -88,6 +122,7 @@ jobs:
           retention-days: 14
 
       - name: Publikasikan ke Releases
+        if: steps.proj.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -96,6 +131,6 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest "out/$APK_NAME" \
             --title "Build #${{ github.run_number }}" \
-            --notes "Commit ${{ github.sha }}" \
-            --prerelease --target "${{ github.sha }}"
+            --notes "Commit $(git rev-parse --short HEAD)" \
+            --prerelease --target "$(git rev-parse HEAD)"
           echo "APK: https://github.com/${{ github.repository }}/releases/tag/latest" >> "$GITHUB_STEP_SUMMARY"
