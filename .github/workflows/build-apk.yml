@@ -3,8 +3,10 @@
 # Alur:
 # 1. Bila ada project.zip di repo, isinya diekstrak ke root repo lalu di-commit
 #    (project.zip dihapus). Setelah itu kode bisa diedit langsung di GitHub.
-# 2. Proyek Gradle dibangun menjadi APK debug yang ditandatangani keystore tetap.
-# 3. APK disimpan sebagai artifact dan di halaman Releases (tag "latest").
+# 2. Android SDK bawaan runner dipakai (tanpa action tambahan).
+# 3. Proyek Gradle dibangun menjadi APK debug yang ditandatangani keystore tetap.
+# 4. APK disimpan sebagai artifact dan di halaman Releases (tag "latest").
+# 5. Bila build gagal, penyebabnya ditampilkan di Summary dan Annotations.
 
 name: Build APK
 
@@ -28,7 +30,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -48,7 +50,9 @@ jobs:
             git add -A
             if ! git diff --cached --quiet; then
               git commit -m "Impor proyek dari project.zip"
-              git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+              git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}" \
+                || { git pull --rebase origin "${GITHUB_REF_NAME}" \
+                     && git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; }
             fi
           fi
           if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
@@ -66,9 +70,32 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
+      # Memakai Android SDK yang sudah ada di runner. Action setup-android v4.0.0
+      # dibuang karena memasang paket "tools" yang sudah tidak ada (sdkmanager gagal).
+      - name: Siapkan Android SDK
         if: steps.proj.outputs.ready == 'true'
-        uses: android-actions/setup-android@v4.0.0
+        run: |
+          set -eu
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK: $SDK"
+          SM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$SM" ]; then SM=$(command -v sdkmanager || true); fi
+          if [ -z "$SM" ]; then
+            echo "::error title=Android SDK::sdkmanager tidak ditemukan di $SDK"
+            ls -la "$SDK" || true
+            exit 1
+          fi
+          echo "sdkmanager: $SM"
+          LOG="$RUNNER_TEMP/sdk.log"
+          yes | "$SM" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          if ! "$SM" --sdk_root="$SDK" "platforms;android-35" "build-tools;34.0.0" > "$LOG" 2>&1; then
+            tr '\r' '\n' < "$LOG" | grep -v '^\[' | tail -n 30 || true
+            echo "::error title=Android SDK::Gagal memasang paket Android SDK. Lihat 30 baris terakhir di log langkah ini."
+            exit 1
+          fi
+          tr '\r' '\n' < "$LOG" | grep -v '^\[' | tail -n 5 || true
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
       - name: Setup Gradle
         if: steps.proj.outputs.ready == 'true'
@@ -93,11 +120,15 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f "$KS_FILE"
           git commit -m "Add signing keystore"
-          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}" \
+            || { git pull --rebase origin "${GITHUB_REF_NAME}" \
+                 && git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; }
 
       - name: Build debug APK
         if: steps.proj.outputs.ready == 'true'
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Kumpulkan APK
         if: steps.proj.outputs.ready == 'true'
@@ -134,3 +165,32 @@ jobs:
             --notes "Commit $(git rev-parse --short HEAD)" \
             --prerelease --target "$(git rev-parse HEAD)"
           echo "APK: https://github.com/${{ github.repository }}/releases/tag/latest" >> "$GITHUB_STEP_SUMMARY"
+
+      # Hanya jalan bila ada langkah yang gagal: menaruh penyebab error di
+      # Annotations (halaman ringkasan run) dan di Summary supaya mudah disalin.
+      - name: Tampilkan penyebab gagal
+        if: failure() && steps.proj.outputs.ready == 'true'
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          if [ ! -s "$LOG" ]; then
+            echo "Tidak ada log build (gagal sebelum Gradle berjalan). Lihat langkah yang bertanda merah."
+            exit 0
+          fi
+          KT=$(grep -E '^e: ' "$LOG" | sed -E 's#^e: ##; s#file://[^ ]*/(app/src/)#\1#' | cut -c1-300 | head -n 20 || true)
+          WW=$(awk '/^\* (Where|What went wrong):/{f=1} /^\* Try:/{f=0} f' "$LOG" | cut -c1-300 | head -n 25 || true)
+          OUT=""
+          if [ -n "$KT" ]; then OUT=$(printf 'Error Kotlin:\n%s\n' "$KT"); fi
+          if [ -n "$WW" ] && [ -n "$OUT" ]; then OUT=$(printf '%s\n\nGradle:\n%s' "$OUT" "$WW");
+          elif [ -n "$WW" ]; then OUT=$(printf 'Gradle:\n%s' "$WW"); fi
+          if [ -z "$OUT" ]; then OUT=$(tail -n 25 "$LOG" | cut -c1-300); fi
+          {
+            echo "### Build gagal"
+            echo
+            echo "Salin teks berikut dan kirim ke Claude:"
+            echo
+            echo '```'
+            printf '%s\n' "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ENC=$(printf '%s' "$OUT" | head -c 3500 | sed -e 's/%/%25/g' -e 's/\r//g' | awk 'NR>1{printf "%%0A"} {printf "%s", $0}')
+          echo "::error title=Build gagal::$ENC"
