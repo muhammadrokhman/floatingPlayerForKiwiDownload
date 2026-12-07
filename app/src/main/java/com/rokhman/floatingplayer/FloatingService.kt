@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -67,6 +68,11 @@ class FloatingService : Service() {
     private lateinit var btnList: ImageButton
     private lateinit var btnLoop: ImageButton
     private lateinit var btnPlay: ImageButton
+    private lateinit var timeText: TextView
+    private lateinit var speedChip: TextView
+    private lateinit var btnTouch: TextView
+    private lateinit var urlRow: LinearLayout
+    private lateinit var urlInput: EditText
     private lateinit var listSection: LinearLayout
     private lateinit var folderText: TextView
     private lateinit var optionsRow: LinearLayout
@@ -118,15 +124,12 @@ class FloatingService : Service() {
     }
 
     private val hideRunnable = Runnable {
-        if (ctl.player.isPlaying && !seeking) setControlsVisible(false)
+        if (ctl.isPlayingNow() && !seeking && !touchMode()) setControlsVisible(false)
     }
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (panelShown && controlsShown && !seeking) {
-                val d = ctl.player.duration
-                if (d > 0) seek.progress = (ctl.player.currentPosition * 1000 / d).toInt()
-            }
+            if (panelShown && controlsShown && !seeking) updateProgress()
             handler.postDelayed(this, 500)
         }
     }
@@ -136,8 +139,35 @@ class FloatingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent != null && intent.action == ACTION_STOP) stopSelf()
+        if (intent != null) {
+            if (intent.action == ACTION_STOP) {
+                stopSelf()
+            } else if (intent.action == ACTION_PLAY) {
+                handlePlay(intent)
+            }
+        }
         return START_NOT_STICKY
+    }
+
+    /** Permintaan putar dari OpenActivity (Buka dengan / Bagikan) atau kotak tautan. */
+    private fun handlePlay(intent: Intent) {
+        startAsForeground()
+        val items = ArrayList<Source>()
+        val paths = intent.getStringArrayListExtra(EXTRA_PATHS)
+        val names = intent.getStringArrayListExtra(EXTRA_NAMES)
+        if (paths != null) {
+            for (i in paths.indices) {
+                val p = paths[i]
+                val n = names?.getOrNull(i) ?: File(p).name
+                items.add(Source(Source.LOCAL, p, n))
+            }
+        }
+        val fromUrl = Source.fromText(intent.getStringExtra(EXTRA_URL))
+        if (fromUrl != null) items.add(fromUrl)
+        if (items.isEmpty()) return
+        resumeOnShow = false
+        showPanel()
+        ctl.playQueue(items)
     }
 
     override fun onCreate() {
@@ -181,6 +211,7 @@ class FloatingService : Service() {
         } catch (e: IllegalArgumentException) {
         }
         ctl.release()
+        UriResolver.clearShared(this)
         super.onDestroy()
     }
 
@@ -291,6 +322,8 @@ class FloatingService : Service() {
         videoBox.onAnyTouch = { if (controlsShown) scheduleHide() }
         texture = TextureView(this)
         videoBox.addView(texture, FrameLayout.LayoutParams(MATCH, MATCH))
+        ctl.yt.container.visibility = View.GONE
+        videoBox.addView(ctl.yt.container, FrameLayout.LayoutParams(MATCH, MATCH))
 
         topBar = LinearLayout(this)
         topBar.orientation = LinearLayout.HORIZONTAL
@@ -306,6 +339,11 @@ class FloatingService : Service() {
         btnMute = Ui.iconButton(this, R.drawable.ic_volume, 36, "Suara")
         btnList = Ui.iconButton(this, R.drawable.ic_list, 36, "Daftar video")
         val btnClose = Ui.iconButton(this, R.drawable.ic_close, 36, "Sembunyikan pemutar")
+        btnTouch = Ui.roundText(this, "Sentuh")
+        btnTouch.visibility = View.GONE
+        val touchLp = LinearLayout.LayoutParams(WRAP, dp(26))
+        touchLp.rightMargin = dp(4)
+        topBar.addView(btnTouch, touchLp)
         topBar.addView(btnMute)
         topBar.addView(btnList)
         topBar.addView(btnClose)
@@ -314,6 +352,25 @@ class FloatingService : Service() {
         bottomBar = LinearLayout(this)
         bottomBar.orientation = LinearLayout.VERTICAL
         bottomBar.setBackgroundColor(Ui.SCRIM)
+
+        val infoRow = LinearLayout(this)
+        infoRow.orientation = LinearLayout.HORIZONTAL
+        infoRow.gravity = Gravity.CENTER_VERTICAL
+        infoRow.setPadding(dp(8), dp(2), dp(8), 0)
+        timeText = TextView(this)
+        timeText.setTextColor(Ui.TEXT)
+        timeText.textSize = 11f
+        timeText.maxLines = 1
+        timeText.text = "00:00 / --:--"
+        infoRow.addView(timeText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        btnLoop = Ui.iconButton(this, R.drawable.ic_repeat, 30, "Ulangi")
+        infoRow.addView(btnLoop)
+        speedChip = Ui.roundText(this, "1x")
+        val speedLp = LinearLayout.LayoutParams(WRAP, dp(24))
+        speedLp.leftMargin = dp(4)
+        infoRow.addView(speedChip, speedLp)
+        bottomBar.addView(infoRow, LinearLayout.LayoutParams(MATCH, WRAP))
+
         seek = SeekBar(this)
         seek.max = 1000
         seek.progressTintList = ColorStateList.valueOf(Ui.ACCENT)
@@ -323,13 +380,19 @@ class FloatingService : Service() {
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER
         val btnPrev = Ui.iconButton(this, R.drawable.ic_prev, 40, "Sebelumnya")
-        btnLoop = Ui.iconButton(this, R.drawable.ic_repeat, 40, "Ulangi")
+        val btnBack10 = Ui.roundText(this, "-10")
         btnPlay = Ui.iconButton(this, R.drawable.ic_pause, 40, "Putar atau jeda")
+        val btnFwd10 = Ui.roundText(this, "+10")
         val btnNext = Ui.iconButton(this, R.drawable.ic_next, 40, "Berikutnya")
-        val buttons = listOf(btnPrev, btnLoop, btnPlay, btnNext)
-        for (b in buttons) {
-            b.layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
-            row.addView(b)
+        val cells = listOf<View>(btnPrev, btnBack10, btnPlay, btnFwd10, btnNext)
+        for (c in cells) {
+            val cellLp = LinearLayout.LayoutParams(0, dp(34), 1f)
+            if (c is TextView) {
+                cellLp.leftMargin = dp(3)
+                cellLp.rightMargin = dp(3)
+            }
+            c.layoutParams = cellLp
+            row.addView(c)
         }
         bottomBar.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
         videoBox.addView(bottomBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
@@ -337,6 +400,10 @@ class FloatingService : Service() {
         btnPrev.setOnClickListener { ctl.step(-1); scheduleHide() }
         btnNext.setOnClickListener { ctl.step(1); scheduleHide() }
         btnPlay.setOnClickListener { ctl.togglePlay(); scheduleHide() }
+        btnBack10.setOnClickListener { ctl.seekBy(-10000L); updateProgress(); scheduleHide() }
+        btnFwd10.setOnClickListener { ctl.seekBy(10000L); updateProgress(); scheduleHide() }
+        speedChip.setOnClickListener { ctl.cycleSpeed(); scheduleHide() }
+        btnTouch.setOnClickListener { toggleTouchMode() }
         btnLoop.setOnClickListener { ctl.toggleLoop(); scheduleHide() }
         btnMute.setOnClickListener { ctl.toggleMute(); scheduleHide() }
         btnList.setOnClickListener { setListShown(!listShown); scheduleHide() }
@@ -344,8 +411,11 @@ class FloatingService : Service() {
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    val d = ctl.player.duration
-                    if (d > 0) ctl.player.seekTo(d * progress / 1000)
+                    val d = ctl.durationMs()
+                    if (d > 0L) {
+                        ctl.seekToFraction(progress / 1000f)
+                        timeText.text = TimeFmt.format(d * progress / 1000L) + " / " + TimeFmt.format(d)
+                    }
                 }
             }
 
@@ -434,6 +504,46 @@ class FloatingService : Service() {
         listSection.orientation = LinearLayout.VERTICAL
         listSection.background = Ui.rounded(Ui.BG, dp(12).toFloat())
         listSection.setPadding(dp(8), dp(8), dp(8), dp(8))
+
+        urlRow = LinearLayout(this)
+        urlRow.orientation = LinearLayout.HORIZONTAL
+        urlRow.gravity = Gravity.CENTER_VERTICAL
+        urlInput = EditText(this)
+        urlInput.hint = "Tautan YouTube / video"
+        urlInput.setHintTextColor(Ui.TEXT_DIM)
+        urlInput.setTextColor(Ui.TEXT)
+        urlInput.textSize = 13f
+        urlInput.setSingleLine(true)
+        urlInput.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        urlInput.setPadding(dp(10), dp(4), dp(10), dp(4))
+        urlInput.background = Ui.rounded(0x33FFFFFF, dp(8).toFloat())
+        urlInput.setOnTouchListener { v, ev ->
+            if (ev.action == MotionEvent.ACTION_DOWN) {
+                setPanelFocusable(true)
+                v.post {
+                    v.requestFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+            false
+        }
+        urlInput.setOnEditorActionListener { _, _, _ ->
+            playUrlFromInput()
+            true
+        }
+        val pasteChip = Ui.chip(this, "Tempel")
+        pasteChip.setOnClickListener { pasteUrl() }
+        val goChip = Ui.chip(this, "Putar")
+        goChip.setOnClickListener { playUrlFromInput() }
+        urlRow.addView(urlInput, LinearLayout.LayoutParams(0, dp(38), 1f))
+        val pasteLp = LinearLayout.LayoutParams(WRAP, WRAP)
+        pasteLp.leftMargin = dp(4)
+        urlRow.addView(pasteChip, pasteLp)
+        val goLp = LinearLayout.LayoutParams(WRAP, WRAP)
+        goLp.leftMargin = dp(4)
+        urlRow.addView(goChip, goLp)
+        listSection.addView(urlRow, LinearLayout.LayoutParams(MATCH, WRAP))
 
         folderText = TextView(this)
         folderText.setTextColor(Ui.TEXT)
@@ -538,7 +648,7 @@ class FloatingService : Service() {
         listView.divider = null
         listView.dividerHeight = 0
         listView.setOnItemClickListener { _, _, position, _ -> onRowClick(position) }
-        listSection.addView(listView, LinearLayout.LayoutParams(MATCH, dp(220)))
+        listSection.addView(listView, LinearLayout.LayoutParams(MATCH, dp(190)))
     }
 
     private fun wireController() {
@@ -546,6 +656,7 @@ class FloatingService : Service() {
         ctl.onList = { renderList() }
         ctl.onState = { updateStateUi() }
         ctl.onTitle = { t -> titleText.text = t }
+        ctl.onMode = { youtube -> applyMode(youtube) }
         ctl.onAspect = { r ->
             aspect = r.coerceIn(0.3f, 3f)
             if (panelShown) applyVideoSize()
@@ -568,7 +679,7 @@ class FloatingService : Service() {
         applyVideoSize()
         setControlsVisible(true)
         if (resumeOnShow) {
-            ctl.player.play()
+            ctl.play()
             resumeOnShow = false
         }
     }
@@ -576,8 +687,8 @@ class FloatingService : Service() {
     private fun hidePanel() {
         if (!panelShown) return
         releaseFocus()
-        resumeOnShow = ctl.player.playWhenReady
-        ctl.player.pause()
+        resumeOnShow = ctl.wantsPlay()
+        ctl.pause()
         handler.removeCallbacks(hideRunnable)
         wm.removeView(panel)
         panelShown = false
@@ -651,19 +762,89 @@ class FloatingService : Service() {
         if (show) scheduleHide()
     }
 
+    /** Mode sentuh YouTube: sentuhan diteruskan ke WebView, kontrol tidak disembunyikan. */
+    private fun touchMode(): Boolean = ctl.isYoutube && !ctl.yt.container.block
+
     private fun scheduleHide() {
         handler.removeCallbacks(hideRunnable)
-        if (controlsShown && ctl.player.isPlaying && !seeking) {
+        if (controlsShown && ctl.isPlayingNow() && !seeking && !touchMode()) {
             handler.postDelayed(hideRunnable, 3000)
         }
     }
 
     private fun updateStateUi() {
-        btnPlay.setImageResource(if (ctl.player.isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+        btnPlay.setImageResource(if (ctl.isPlayingNow()) R.drawable.ic_pause else R.drawable.ic_play)
         btnMute.setImageResource(if (prefs.muted) R.drawable.ic_volume_off else R.drawable.ic_volume)
         Ui.tint(btnLoop, if (prefs.loop) Ui.ACCENT else Ui.TEXT)
         Ui.tint(btnList, if (listShown) Ui.ACCENT else Ui.TEXT)
+        val sp = ctl.speed()
+        speedChip.text = Speeds.label(sp)
+        Ui.setChipOn(speedChip, sp != 1f)
         scheduleHide()
+    }
+
+    private fun updateProgress() {
+        val d = ctl.durationMs()
+        val p = ctl.positionMs()
+        if (d > 0L) seek.progress = (p * 1000L / d).toInt().coerceIn(0, 1000)
+        timeText.text = TimeFmt.format(p) + " / " + (if (d > 0L) TimeFmt.format(d) else "--:--")
+    }
+
+    /** Ganti tampilan antara pemutar biasa (TextureView) dan YouTube (WebView). */
+    private fun applyMode(youtube: Boolean) {
+        texture.visibility = if (youtube) View.INVISIBLE else View.VISIBLE
+        ctl.yt.container.visibility = if (youtube) View.VISIBLE else View.GONE
+        ctl.yt.container.block = true
+        btnTouch.visibility = if (youtube) View.VISIBLE else View.GONE
+        Ui.setChipOn(btnTouch, false)
+        updateStateUi()
+    }
+
+    private fun toggleTouchMode() {
+        val f = ctl.yt.container
+        f.block = !f.block
+        Ui.setChipOn(btnTouch, !f.block)
+        setControlsVisible(true)
+    }
+
+    // ---------- kotak tautan ----------
+
+    private fun playUrlFromInput() {
+        val text = urlInput.text.toString().trim()
+        if (text.isEmpty()) {
+            showMessage("Tempel atau ketik tautan dulu.")
+            return
+        }
+        if (ctl.playText(text)) {
+            showMessage("")
+            releaseFocus()
+            scheduleHide()
+        } else {
+            showMessage("Tautan tidak dikenali. Harus diawali http:// atau https://")
+        }
+    }
+
+    private fun pasteUrl() {
+        setPanelFocusable(true)
+        handler.postDelayed({
+            var raw: String? = null
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    raw = clip.getItemAt(0).coerceToText(this)?.toString()
+                }
+            } catch (e: Exception) {
+            }
+            val t = raw
+            releaseFocus()
+            if (t == null || t.isBlank()) {
+                showMessage("Clipboard kosong atau tidak bisa dibaca.")
+            } else {
+                urlInput.setText(t.trim())
+                showMessage("")
+            }
+        }, 250)
     }
 
     // ---------- keyboard focus for the search box ----------
@@ -681,6 +862,7 @@ class FloatingService : Service() {
 
     private fun releaseFocus() {
         search.clearFocus()
+        urlInput.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(search.windowToken, 0)
         setPanelFocusable(false)
@@ -702,6 +884,7 @@ class FloatingService : Service() {
         Ui.setChipOn(chipChild, prefs.child)
         chipSort.text = if (prefs.sortOld) "Terlama" else "Terbaru"
         val busy = if (browseMode) View.GONE else View.VISIBLE
+        urlRow.visibility = busy
         optionsRow.visibility = busy
         opacityRow.visibility = busy
         search.visibility = busy
@@ -795,6 +978,10 @@ class FloatingService : Service() {
     }
 
     companion object {
+        const val ACTION_PLAY = "com.rokhman.floatingplayer.PLAY"
+        const val EXTRA_URL = "url"
+        const val EXTRA_PATHS = "paths"
+        const val EXTRA_NAMES = "names"
         private const val CHANNEL = "floating_player"
         private const val NOTIF_ID = 1
         private const val ACTION_STOP = "com.rokhman.floatingplayer.STOP"

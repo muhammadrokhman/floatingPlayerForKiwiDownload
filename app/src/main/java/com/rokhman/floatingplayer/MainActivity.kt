@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.text.InputType
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -20,6 +22,7 @@ class MainActivity : Activity() {
 
     private lateinit var overlayStatus: TextView
     private lateinit var storageStatus: TextView
+    private lateinit var urlBox: EditText
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
@@ -67,12 +70,25 @@ class MainActivity : Activity() {
         col.addView(start, startLp)
         col.addView(button("Hentikan pemutar") { stopPlayer() })
 
+        val linkTitle = text("Putar dari tautan", 16f, true)
+        linkTitle.setPadding(0, dp(24), 0, 0)
+        col.addView(linkTitle)
+        urlBox = EditText(this)
+        urlBox.hint = "Tempel tautan YouTube atau video"
+        urlBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        col.addView(urlBox)
+        col.addView(button("Putar tautan") { playLink() })
+
         val note = text(
             "Folder bawaan: " + Prefs.DEFAULT_FOLDER + "\n\n" +
                 "Catatan: Android 11 ke atas tidak mengizinkan aplikasi lain membaca folder " +
                 "Android/data. Bila daftar video kosong, ubah lokasi unduhan Kiwi Browser ke " +
                 "folder biasa (misalnya Download di SD card), lalu pilih folder itu dari " +
-                "daftar di pemutar.",
+                "daftar di pemutar.\n\n" +
+                "Dari aplikasi lain: buka atau bagikan video, lalu pilih Floating Player. " +
+                "Tautan YouTube diputar lewat pemutar resmi YouTube (maksimal 2x, iklan bisa " +
+                "muncul). Tautan video langsung (mp4, m3u8, dan sejenisnya) diputar oleh " +
+                "pemutar sendiri sampai 3x.",
             13f,
             false
         )
@@ -145,5 +161,22 @@ class MainActivity : Activity() {
 
     private fun stopPlayer() {
         stopService(Intent(this, FloatingService::class.java))
+    }
+
+    private fun playLink() {
+        if (!hasOverlay()) {
+            Toast.makeText(this, "Izinkan tampil di atas aplikasi lain dulu.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val link = UrlUtil.firstUrl(urlBox.text.toString().trim())
+        if (link == null) {
+            Toast.makeText(this, "Tempel tautan yang diawali http:// atau https://", Toast.LENGTH_LONG).show()
+            return
+        }
+        val i = Intent(this, FloatingService::class.java)
+        i.action = FloatingService.ACTION_PLAY
+        i.putExtra(FloatingService.EXTRA_URL, link)
+        startForegroundService(i)
+        moveTaskToBack(true)
     }
 }

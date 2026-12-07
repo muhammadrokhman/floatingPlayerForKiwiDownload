@@ -69,6 +69,31 @@ object Ui {
         val ctx = t.context
         t.background = rounded(if (on) 0x668AB4F8 else 0x33FFFFFF, dp(ctx, 14).toFloat())
     }
+
+    /** Tombol teks kecil berlatar bulat, dipakai untuk -10, +10, kecepatan. */
+    fun roundText(ctx: Context, label: String): TextView {
+        val t = TextView(ctx)
+        t.text = label
+        t.setTextColor(TEXT)
+        t.textSize = 12f
+        t.gravity = android.view.Gravity.CENTER
+        t.setTypeface(t.typeface, android.graphics.Typeface.BOLD)
+        t.setPadding(dp(8), 0, dp(8), 0)
+        t.background = rounded(0x33FFFFFF, dp(14).toFloat())
+        return t
+    }
+}
+
+/**
+ * Pembungkus WebView. Saat [block] aktif, semua sentuhan dicegat dan ditolak, sehingga
+ * tidak sampai ke WebView dan jatuh ke VideoBox di belakangnya (geser, cubit, ketuk).
+ */
+class BlockFrame(ctx: Context) : FrameLayout(ctx) {
+    var block = true
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = block
+
+    override fun onTouchEvent(event: MotionEvent): Boolean = false
 }
 
 class PanelRoot(ctx: Context, private val onBack: () -> Unit) : LinearLayout(ctx) {

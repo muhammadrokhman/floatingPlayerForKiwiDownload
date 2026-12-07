@@ -35,6 +35,10 @@ class Prefs(context: Context) {
         get() = sp.getFloat("scale", 1f)
         set(v) { sp.edit().putFloat("scale", v).apply() }
 
+    var speed: Float
+        get() = sp.getFloat("speed", 1f)
+        set(v) { sp.edit().putFloat("speed", v).apply() }
+
     var bubbleX: Int
         get() = sp.getInt("bubbleX", -1)
         set(v) { sp.edit().putInt("bubbleX", v).apply() }
