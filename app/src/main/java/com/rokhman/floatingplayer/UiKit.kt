@@ -78,8 +78,8 @@ object Ui {
         t.textSize = 12f
         t.gravity = android.view.Gravity.CENTER
         t.setTypeface(t.typeface, android.graphics.Typeface.BOLD)
-        t.setPadding(dp(8), 0, dp(8), 0)
-        t.background = rounded(0x33FFFFFF, dp(14).toFloat())
+        t.setPadding(dp(ctx, 8), 0, dp(ctx, 8), 0)
+        t.background = rounded(0x33FFFFFF, dp(ctx, 14).toFloat())
         return t
     }
 }
