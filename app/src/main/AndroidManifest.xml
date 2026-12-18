@@ -26,6 +26,11 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!-- Target Bagikan langsung (baris atas menu Bagikan, Android 10 ke atas) -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- Pintu masuk tanpa tampilan: agar aplikasi ini muncul di "Buka dengan" dan "Bagikan". -->
@@ -88,6 +93,19 @@
                 <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
+
+        <!-- Menu seleksi teks: sorot sebuah tautan di aplikasi mana pun, lalu pilih "Putar di Floating Player". -->
+        <activity-alias
+            android:name=".PlayTextAlias"
+            android:exported="true"
+            android:label="@string/play_in_app"
+            android:targetActivity=".OpenActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
 
         <service
             android:name=".FloatingService"

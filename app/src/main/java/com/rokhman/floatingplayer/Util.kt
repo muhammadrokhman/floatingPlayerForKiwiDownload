@@ -53,6 +53,18 @@ object UrlUtil {
     fun isHttp(s: String): Boolean =
         s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)
 
+    private val MEDIA_EXT = Regex(
+        "\\.(mp4|m4v|m3u8|webm|mkv|mov|3gp|ts|mpd|mp3|m4a|aac|ogg|opus)(?:[?#].*)?$",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Tautan yang masuk akal diputar: video YouTube atau alamat berkas/siaran media. */
+    fun looksPlayable(url: String): Boolean {
+        val u = url.trim()
+        if (youtube(u) != null) return true
+        return isHttp(u) && MEDIA_EXT.containsMatchIn(u)
+    }
+
     /** Kembalikan id video bila [url] adalah tautan video YouTube, selain itu null. */
     fun youtube(url: String): YtRef? {
         val m = PARTS.find(url.trim()) ?: return null

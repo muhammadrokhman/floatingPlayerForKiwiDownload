@@ -1,6 +1,7 @@
 package com.rokhman.floatingplayer
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +28,8 @@ class PlayerController(context: Context, private val prefs: Prefs) {
     val yt = YtEngine(context, main)
 
     private val io = Executors.newSingleThreadExecutor()
+    private val shotIo = Executors.newSingleThreadExecutor()
+    private var textureRef: TextureView? = null
     private var scanId = 0
     private var all: List<VideoItem> = emptyList()
     private var queue: List<Source> = emptyList()
@@ -50,6 +53,12 @@ class PlayerController(context: Context, private val prefs: Prefs) {
     var onTitle: ((String) -> Unit)? = null
     var onAspect: ((Float) -> Unit)? = null
     var onMode: ((Boolean) -> Unit)? = null
+
+    /** Dipanggil setiap kali video baru mulai diputar (untuk berganti buku catatan). */
+    var onSource: ((Source) -> Unit)? = null
+
+    /** Dipanggil saat judul asli video YouTube diketahui (bukan pesan kesalahan). */
+    var onNameKnown: ((String) -> Unit)? = null
 
     val isYoutube: Boolean
         get() = current?.kind == Source.YOUTUBE
@@ -89,6 +98,7 @@ class PlayerController(context: Context, private val prefs: Prefs) {
         yt.onTitle = { t ->
             currentTitle = t
             onTitle?.invoke(t)
+            onNameKnown?.invoke(t)
         }
         yt.onError = { msg -> onTitle?.invoke(msg) }
         yt.onEnded = { onYoutubeEnded() }
@@ -107,7 +117,61 @@ class PlayerController(context: Context, private val prefs: Prefs) {
     }
 
     fun attach(view: TextureView) {
+        textureRef = view
         player.setVideoTextureView(view)
+    }
+
+    /**
+     * Ambil gambar dari frame yang sedang tampil, sebesar video aslinya (maksimal 1920 px).
+     * Hanya untuk pemutar biasa; video YouTube diputar di WebView sehingga tidak bisa ditangkap.
+     * [done] dipanggil di thread utama dengan hasilnya, atau null bila gagal.
+     */
+    fun captureFrame(done: (Bitmap?) -> Unit) {
+        val src = current
+        val view = textureRef
+        if (src == null || isYoutube || view == null) {
+            done(null)
+            return
+        }
+        val pos = player.currentPosition
+        var bmp: Bitmap? = null
+        try {
+            val vs = player.videoSize
+            val par = if (vs.pixelWidthHeightRatio > 0f) vs.pixelWidthHeightRatio else 1f
+            var w = (vs.width * par).toInt()
+            var h = vs.height
+            if (w <= 0 || h <= 0) {
+                w = view.width
+                h = view.height
+            }
+            val longest = maxOf(w, h)
+            if (longest > MAX_SHOT_SIDE) {
+                val k = MAX_SHOT_SIDE.toFloat() / longest
+                w = (w * k).toInt()
+                h = (h * k).toInt()
+            }
+            if (w >= 2 && h >= 2) bmp = view.getBitmap(w, h)
+        } catch (e: Throwable) {
+            bmp = null
+        }
+        val got = bmp
+        if (got != null && !ShotSaver.looksBlack(got)) {
+            done(got)
+            return
+        }
+        // Hasil kosong atau hitam. Untuk berkas lokal, coba ambil frame langsung dari berkasnya.
+        if (src.kind == Source.LOCAL) {
+            try {
+                shotIo.execute {
+                    val f = ShotSaver.frameFromFile(src.ref, pos)
+                    main.post { done(f ?: got) }
+                }
+                return
+            } catch (e: Exception) {
+                // Eksekutor sudah ditutup: pakai hasil yang ada.
+            }
+        }
+        done(got)
     }
 
     // ---------- daftar folder ----------
@@ -210,6 +274,7 @@ class PlayerController(context: Context, private val prefs: Prefs) {
         currentPath = if (src.kind == Source.LOCAL) src.ref else null
         currentTitle = src.title
         onTitle?.invoke(src.title)
+        onSource?.invoke(src)
         if (src.kind == Source.YOUTUBE) {
             player.stop()
             player.clearMediaItems()
@@ -370,11 +435,13 @@ class PlayerController(context: Context, private val prefs: Prefs) {
     fun release() {
         main.removeCallbacksAndMessages(null)
         io.shutdownNow()
+        shotIo.shutdownNow()
         yt.release()
         player.release()
     }
 
     companion object {
+        private const val MAX_SHOT_SIDE = 1920
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/120.0.0.0 Mobile Safari/537.36"

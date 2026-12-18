@@ -101,6 +101,11 @@ class OpenActivity : Activity() {
             }
         } else if (action == Intent.ACTION_SEND_MULTIPLE) {
             for (u in streamUris(src)) addUri(u, urls, uris)
+        } else if (action == Intent.ACTION_PROCESS_TEXT) {
+            // Menu seleksi teks: tautan yang disorot pengguna di aplikasi lain.
+            val selected = src.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+            val u = UrlUtil.firstUrl(selected?.toString())
+            if (u != null) urls.add(u)
         }
     }
 

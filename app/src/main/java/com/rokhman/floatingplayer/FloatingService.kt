@@ -5,7 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -14,6 +16,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -41,6 +44,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +87,16 @@ class FloatingService : Service() {
     private lateinit var messageText: TextView
     private lateinit var listView: ListView
     private val adapter by lazy { RowAdapter(this) }
+
+    private lateinit var strip: LinearLayout
+    private lateinit var chipCatat: TextView
+    private lateinit var chipFoto: TextView
+    private lateinit var chipNotes: TextView
+    private var notes: NotesPanel? = null
+    private var notesView: View? = null
+    private var notesShown = false
+    private var noteResume = false
+    private var shotBusy = false
 
     private var panelShown = false
     private var listShown = false
@@ -130,6 +144,7 @@ class FloatingService : Service() {
     private val ticker = object : Runnable {
         override fun run() {
             if (panelShown && controlsShown && !seeking) updateProgress()
+            if (panelShown && notesShown) notes?.tick(ctl.positionMs())
             handler.postDelayed(this, 500)
         }
     }
@@ -210,6 +225,7 @@ class FloatingService : Service() {
             wm.removeView(bubble)
         } catch (e: IllegalArgumentException) {
         }
+        notes?.release()
         ctl.release()
         UriResolver.clearShared(this)
         super.onDestroy()
@@ -473,14 +489,28 @@ class FloatingService : Service() {
         }
 
         buildListSection()
+        buildStrip()
+        buildNotesSection()
         val vlp = LinearLayout.LayoutParams(dp(200), dp(356))
         vlp.gravity = Gravity.CENTER_HORIZONTAL
         panel.addView(videoBox, vlp)
+        val slp = LinearLayout.LayoutParams(dp(200), WRAP)
+        slp.gravity = Gravity.CENTER_HORIZONTAL
+        slp.topMargin = dp(4)
+        panel.addView(strip, slp)
         val llp = LinearLayout.LayoutParams(dp(300), WRAP)
         llp.gravity = Gravity.CENTER_HORIZONTAL
         llp.topMargin = dp(6)
         panel.addView(listSection, llp)
         listSection.visibility = View.GONE
+        val nv = notesView
+        if (nv != null) {
+            val nlp = LinearLayout.LayoutParams(dp(300), WRAP)
+            nlp.gravity = Gravity.CENTER_HORIZONTAL
+            nlp.topMargin = dp(6)
+            panel.addView(nv, nlp)
+            nv.visibility = View.GONE
+        }
 
         panelLp = WindowManager.LayoutParams(
             WRAP, WRAP,
@@ -497,6 +527,53 @@ class FloatingService : Service() {
         val size = videoSizePx()
         panelLp.x = if (prefs.panelX >= 0) prefs.panelX else (dm.widthPixels - size[0]) / 2
         panelLp.y = if (prefs.panelY >= 0) prefs.panelY else dp(72)
+    }
+
+    /** Baris tombol di bawah video: Catat, Foto, dan buka daftar Catatan. */
+    private fun buildStrip() {
+        strip = LinearLayout(this)
+        strip.orientation = LinearLayout.HORIZONTAL
+        strip.gravity = Gravity.CENTER_VERTICAL
+        strip.background = Ui.rounded(Ui.BG, dp(12).toFloat())
+        strip.setPadding(dp(4), dp(4), dp(4), dp(4))
+        chipCatat = stripChip("Catat")
+        chipFoto = stripChip("Foto")
+        chipNotes = stripChip("Catatan")
+        Ui.setChipOn(chipCatat, true)
+        strip.addView(chipCatat, stripLp(1f))
+        strip.addView(chipFoto, stripLp(1f))
+        strip.addView(chipNotes, stripLp(1.5f))
+        chipCatat.setOnClickListener { onCatat() }
+        chipFoto.setOnClickListener { onFoto() }
+        chipNotes.setOnClickListener { setNotesShown(!notesShown) }
+    }
+
+    private fun stripChip(label: String): TextView {
+        val c = Ui.roundText(this, label)
+        c.textSize = 11f
+        c.maxLines = 1
+        c.ellipsize = TextUtils.TruncateAt.END
+        c.setPadding(dp(4), 0, dp(4), 0)
+        return c
+    }
+
+    private fun stripLp(weight: Float): LinearLayout.LayoutParams {
+        val lp = LinearLayout.LayoutParams(0, dp(30), weight)
+        lp.leftMargin = dp(3)
+        lp.rightMargin = dp(3)
+        return lp
+    }
+
+    /** Kegagalan membangun fitur catatan tidak boleh menjatuhkan pemutar. */
+    private fun buildNotesSection() {
+        try {
+            val p = NotesPanel(this, notesHost)
+            notes = p
+            notesView = p.root
+        } catch (e: Exception) {
+            notes = null
+            notesView = null
+        }
     }
 
     private fun buildListSection() {
@@ -657,6 +734,8 @@ class FloatingService : Service() {
         ctl.onState = { updateStateUi() }
         ctl.onTitle = { t -> titleText.text = t }
         ctl.onMode = { youtube -> applyMode(youtube) }
+        ctl.onSource = { src -> notes?.bind(src) }
+        ctl.onNameKnown = { t -> notes?.setTitle(t) }
         ctl.onAspect = { r ->
             aspect = r.coerceIn(0.3f, 3f)
             if (panelShown) applyVideoSize()
@@ -695,6 +774,7 @@ class FloatingService : Service() {
     }
 
     private fun setListShown(show: Boolean) {
+        if (show && notesShown) setNotesShown(false)
         listShown = show
         listSection.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) {
@@ -720,8 +800,8 @@ class FloatingService : Service() {
         val maxW = maxOf(dp(150), dm.widthPixels - dp(16))
         var w = (baseW * scale).toInt().coerceIn(dp(150), maxW)
         var h = (w / aspect).toInt()
-        val listH = if (listShown) dp(420) else 0
-        val maxH = dm.heightPixels - dp(120) - listH
+        val extraH = if (listShown) dp(420) else if (notesShown) dp(370) else 0
+        val maxH = dm.heightPixels - dp(120) - dp(44) - extraH
         if (maxH > dp(120) && h > maxH) {
             h = maxH
             w = (h * aspect).toInt()
@@ -735,6 +815,9 @@ class FloatingService : Service() {
         lp.width = s[0]
         lp.height = s[1]
         videoBox.layoutParams = lp
+        val slp = strip.layoutParams as LinearLayout.LayoutParams
+        slp.width = maxOf(s[0], dp(200))
+        strip.layoutParams = slp
         panel.post {
             if (panelShown) {
                 clampTo(panelLp, panel.width, panel.height)
@@ -863,6 +946,7 @@ class FloatingService : Service() {
     private fun releaseFocus() {
         search.clearFocus()
         urlInput.clearFocus()
+        notes?.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(search.windowToken, 0)
         setPanelFocusable(false)
@@ -975,6 +1059,190 @@ class FloatingService : Service() {
         search.setText("")
         ctl.setFolder(dir.path)
         renderList()
+    }
+
+    // ---------- catatan dan foto ----------
+
+    private val notesHost = object : NotesHost {
+        override fun positionMs(): Long = ctl.positionMs()
+
+        override fun durationMs(): Long = ctl.durationMs()
+
+        override fun seekAndPlay(ms: Long) {
+            ctl.seekToMs(ms)
+            ctl.play()
+            updateProgress()
+            scheduleHide()
+        }
+
+        override fun focusInput(v: View) {
+            setPanelFocusable(true)
+            v.post {
+                v.requestFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+
+        override fun releaseInput() {
+            releaseFocus()
+        }
+
+        override fun toast(msg: String) {
+            showToast(msg)
+        }
+
+        override fun copyText(label: String, text: String) {
+            copyToClipboard(label, text)
+        }
+
+        override fun shareText(subject: String, text: String) {
+            shareAsText(subject, text)
+        }
+
+        override fun openImage(ref: String) {
+            openImageRef(ref)
+        }
+
+        override fun onDraft(open: Boolean) {
+            onDraftChanged(open)
+        }
+
+        override fun onCount(n: Int) {
+            onNotesCount(n)
+        }
+    }
+
+    private fun setNotesShown(show: Boolean) {
+        val v = notesView
+        if (v == null) {
+            if (show) showToast("Fitur catatan tidak tersedia.")
+            return
+        }
+        if (show && listShown) setListShown(false)
+        notesShown = show
+        v.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) {
+            notes?.clearFocus()
+            releaseFocus()
+        }
+        Ui.setChipOn(chipNotes, show)
+        applyVideoSize()
+    }
+
+    /** Ketuk Catat: jeda video, lalu tulis catatan di waktu yang sedang diputar. */
+    private fun onCatat() {
+        val n = notes
+        if (n == null) {
+            showToast("Fitur catatan tidak tersedia.")
+            return
+        }
+        if (ctl.current == null) {
+            showToast("Putar video dulu, lalu ketuk Catat.")
+            return
+        }
+        val t = ctl.positionMs()
+        setNotesShown(true)
+        n.startDraft(t)
+    }
+
+    /** Ketuk Foto: simpan gambar frame yang sedang tampil sebagai catatan bergambar. */
+    private fun onFoto() {
+        val n = notes
+        if (n == null) {
+            showToast("Fitur catatan tidak tersedia.")
+            return
+        }
+        if (ctl.current == null) {
+            showToast("Putar video dulu, lalu ketuk Foto.")
+            return
+        }
+        if (ctl.isYoutube) {
+            showToast("Foto untuk video YouTube belum tersedia. Pakai Catat untuk menandai waktunya.")
+            return
+        }
+        if (n.isEditing()) {
+            showToast("Simpan atau batalkan ubahan catatan dulu.")
+            return
+        }
+        if (shotBusy) return
+        shotBusy = true
+        val t = ctl.positionMs()
+        ctl.captureFrame { bmp ->
+            if (bmp == null) {
+                shotBusy = false
+                showToast("Gagal mengambil gambar dari video.")
+            } else {
+                n.addShot(bmp, t) { shotBusy = false }
+            }
+        }
+    }
+
+    private fun onDraftChanged(open: Boolean) {
+        if (open) {
+            noteResume = ctl.wantsPlay()
+            ctl.pause()
+            handler.removeCallbacks(hideRunnable)
+        } else {
+            if (noteResume) ctl.play()
+            noteResume = false
+            scheduleHide()
+        }
+    }
+
+    private fun onNotesCount(n: Int) {
+        if (::chipNotes.isInitialized) chipNotes.text = NoteLogic.countLabel(n)
+    }
+
+    private fun showToast(msg: String) {
+        try {
+            val len = if (msg.length > 40) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            Toast.makeText(this, msg, len).show()
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        } catch (e: Exception) {
+            showToast("Gagal menyalin ke clipboard.")
+        }
+    }
+
+    private fun shareAsText(subject: String, text: String) {
+        try {
+            val send = Intent(Intent.ACTION_SEND)
+            send.type = "text/plain"
+            send.putExtra(Intent.EXTRA_SUBJECT, subject)
+            send.putExtra(Intent.EXTRA_TEXT, text)
+            val chooser = Intent.createChooser(send, "Bagikan catatan")
+            // Jangan tawarkan aplikasi ini sendiri sebagai tujuan.
+            chooser.putExtra(
+                Intent.EXTRA_EXCLUDE_COMPONENTS,
+                arrayOf(ComponentName(this, OpenActivity::class.java))
+            )
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(chooser)
+        } catch (e: Exception) {
+            showToast("Tidak bisa membuka menu Bagikan.")
+        }
+    }
+
+    private fun openImageRef(ref: String) {
+        if (!ref.startsWith("content:")) {
+            showToast("Gambar ada di: " + ref)
+            return
+        }
+        try {
+            val i = Intent(Intent.ACTION_VIEW)
+            i.setDataAndType(Uri.parse(ref), "image/*")
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(i)
+        } catch (e: Exception) {
+            showToast("Tidak ada aplikasi untuk membuka gambar.")
+        }
     }
 
     companion object {

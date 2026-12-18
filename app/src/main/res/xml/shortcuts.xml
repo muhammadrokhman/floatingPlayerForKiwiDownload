@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Target Bagikan langsung: membuat Floating Player muncul di baris atas menu Bagikan untuk teks/tautan. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.rokhman.floatingplayer.OpenActivity">
+        <data android:mimeType="text/plain" />
+        <category android:name="com.rokhman.floatingplayer.category.PLAY_LINK" />
+    </share-target>
+</shortcuts>
